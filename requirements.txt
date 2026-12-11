@@ -1,0 +1,3 @@
+# Pure Python 3.11 standard library runtime — zero external packages required.
+# All numeric reduction, SQLite WAL persistence, HTTP serving, and benchmarking
+# use built-in standard library modules only.
