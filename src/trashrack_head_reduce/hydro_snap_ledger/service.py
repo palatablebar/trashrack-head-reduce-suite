@@ -6,7 +6,10 @@ import json
 import sqlite3
 import threading
 import time
+from decimal import Decimal
 from typing import Any
+
+from trashrack_head_reduce.bay_panel_reducer.models import BayShardState
 
 from .models import (
     BayCommitRecord,
@@ -15,6 +18,8 @@ from .models import (
     OptimisticLockError,
     RackSnapshotRecord,
     RetractReceipt,
+    RetractionEligibility,
+    RetractionRejectedError,
     RuleNotFoundError,
     RuleRollbackOutcome,
 )
@@ -43,8 +48,24 @@ CREATE TABLE IF NOT EXISTS rack_snapshots (
     FOREIGN KEY(rule_version) REFERENCES hydro_rules(rule_version),
     FOREIGN KEY(batch_key) REFERENCES bay_commits(batch_key)
 );
+CREATE TABLE IF NOT EXISTS bay_commit_shards (
+    batch_key TEXT NOT NULL,
+    rule_version INTEGER NOT NULL,
+    bay_id TEXT NOT NULL,
+    active_count INTEGER NOT NULL,
+    weight_sum TEXT NOT NULL,
+    mean_mm TEXT NOT NULL,
+    m2_mm2 TEXT NOT NULL,
+    flow_sum_cms TEXT NOT NULL,
+    alert_ratio_sum TEXT NOT NULL,
+    seq_no INTEGER NOT NULL,
+    PRIMARY KEY (batch_key, bay_id),
+    FOREIGN KEY(batch_key) REFERENCES bay_commits(batch_key)
+);
 CREATE INDEX IF NOT EXISTS idx_commits_rule_status ON bay_commits(rule_version, status);
 CREATE INDEX IF NOT EXISTS idx_snapshots_rule ON rack_snapshots(rule_version, snapshot_id DESC);
+CREATE INDEX IF NOT EXISTS idx_shards_batch ON bay_commit_shards(batch_key);
+CREATE INDEX IF NOT EXISTS idx_shards_rule_seq ON bay_commit_shards(rule_version, seq_no);
 """
 
 _INSERT_RULE_SQL = (
@@ -303,6 +324,235 @@ class HydroSnapLedgerService:
                     self._conn.execute("ROLLBACK")
                 raise
 
+    def get_commit(self, batch_key: str) -> BayCommitRecord | None:
+        """Fetches a single commit row regardless of status; supports cross-restart idempotency."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM bay_commits WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+            return self._row_to_commit(row) if row is not None else None
+
+    def record_commit_shards(
+        self,
+        batch_key: str,
+        rule_version: int,
+        seq_no: int,
+        shards: dict[str, BayShardState],
+    ) -> None:
+        """Durably stores the exact Decimal sufficient-statistic shards of one committed batch.
+
+        These rows are the authoritative source for exact inverse retraction and for
+        deterministic whole-history replay after a shift change or process restart.
+        Raw samples are never retained, keeping flood-season storage proportional to
+        (batches x active bays) rather than to raw sample volume. A fully masked batch
+        persists a single empty-marker sentinel row so its retraction eligibility and
+        retention ordering remain well defined despite contributing zero statistics.
+        """
+        rows = [
+            (
+                batch_key,
+                rule_version,
+                bay_id,
+                shard.active_count,
+                str(shard.weight_sum),
+                str(shard.mean_mm),
+                str(shard.m2_mm2),
+                str(shard.flow_sum_cms),
+                str(shard.alert_ratio_sum),
+                seq_no,
+            )
+            for bay_id, shard in sorted(shards.items())
+        ]
+        if not rows:
+            # Sentinel: bay_id "" never collides with real bay identifiers.
+            rows = [(batch_key, rule_version, "", 0, "0", "0", "0", "0", "0", seq_no)]
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "DELETE FROM bay_commit_shards WHERE batch_key = ?", (batch_key,)
+                )
+                self._conn.executemany(
+                    "INSERT INTO bay_commit_shards (batch_key, rule_version, bay_id,"
+                    " active_count, weight_sum, mean_mm, m2_mm2, flow_sum_cms,"
+                    " alert_ratio_sum, seq_no) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _row_to_shard(batch_key: str, row: sqlite3.Row) -> tuple[str, BayShardState]:
+        return str(row["bay_id"]), BayShardState(
+            bay_id=str(row["bay_id"]),
+            active_count=int(row["active_count"]),
+            weight_sum=Decimal(str(row["weight_sum"])),
+            mean_mm=Decimal(str(row["mean_mm"])),
+            m2_mm2=Decimal(str(row["m2_mm2"])),
+            flow_sum_cms=Decimal(str(row["flow_sum_cms"])),
+            alert_ratio_sum=Decimal(str(row["alert_ratio_sum"])),
+        )
+
+    def get_commit_shards(self, batch_key: str) -> dict[str, BayShardState] | None:
+        """Returns persisted shards for a batch, or ``None`` when the retention window purged them.
+
+        An empty dict denotes a durably retained batch whose samples were all masked;
+        ``None`` denotes a batch whose shard evidence no longer exists.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM bay_commit_shards WHERE batch_key = ? ORDER BY bay_id ASC",
+                (batch_key,),
+            ).fetchall()
+            if not rows:
+                return None
+            return dict(
+                self._row_to_shard(batch_key, row) for row in rows if str(row["bay_id"]) != ""
+            )
+
+    def list_committed_shard_batches(
+        self,
+        rule_version: int | None = None,
+    ) -> list[tuple[int, str, int, dict[str, BayShardState]]]:
+        """Lists durable committed batches in canonical commit (seq) order for exact replay.
+
+        Only batches still carrying shard rows and whose ledger status is COMMITTED are
+        returned, so retracted and retention-purged batches never re-enter a rebuild.
+        """
+        with self._lock:
+            if rule_version is None:
+                rows = self._conn.execute(
+                    "SELECT s.* FROM bay_commit_shards s"
+                    " JOIN bay_commits c ON c.batch_key = s.batch_key"
+                    " WHERE c.status = 'COMMITTED'"
+                    " ORDER BY s.seq_no ASC, s.batch_key ASC, s.bay_id ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT s.* FROM bay_commit_shards s"
+                    " JOIN bay_commits c ON c.batch_key = s.batch_key"
+                    " WHERE c.status = 'COMMITTED' AND s.rule_version = ?"
+                    " ORDER BY s.seq_no ASC, s.batch_key ASC, s.bay_id ASC",
+                    (rule_version,),
+                ).fetchall()
+            grouped: dict[str, list[sqlite3.Row]] = {}
+            meta: dict[str, tuple[int, int]] = {}
+            for row in rows:
+                key = str(row["batch_key"])
+                meta[key] = (int(row["seq_no"]), int(row["rule_version"]))
+                if str(row["bay_id"]) == "":
+                    grouped.setdefault(key, [])  # empty-marker batch, zero active shards
+                    continue
+                grouped.setdefault(key, []).append(row)
+            ordered: list[tuple[int, str, int, dict[str, BayShardState]]] = []
+            for key in sorted(grouped, key=lambda k: (meta[k][0], k)):
+                seq_no, ver = meta[key]
+                shards = dict(self._row_to_shard(key, row) for row in grouped[key])
+                ordered.append((seq_no, key, ver, shards))
+            return ordered
+
+    def count_shard_batches(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(DISTINCT batch_key) AS cnt FROM bay_commit_shards"
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def purge_shard_retention(self, keep_batches: int) -> list[str]:
+        """Enforces the durable retention bound by purging the oldest shard batches.
+
+        Only shard rows (compact sufficient statistics) are deleted; the audit row in
+        ``bay_commits`` is retained. Purged batches become ``out_of_retention`` and can
+        no longer be exactly retracted, which is reported explicitly by eligibility checks.
+        """
+        if keep_batches < 0:
+            raise ValueError("keep_batches must be non-negative")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT batch_key FROM bay_commit_shards"
+                    " ORDER BY seq_no ASC, batch_key ASC"
+                ).fetchall()
+                all_keys = [str(r["batch_key"]) for r in rows]
+                purge_keys = all_keys[: max(0, len(all_keys) - keep_batches)]
+                if purge_keys:
+                    placeholders = ",".join("?" for _ in purge_keys)
+                    self._conn.execute(
+                        f"DELETE FROM bay_commit_shards WHERE batch_key IN ({placeholders})",
+                        purge_keys,
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            return purge_keys
+
+    def check_retraction_eligibility(self, batch_key: str) -> RetractionEligibility:
+        """Computes the durable, restart-safe verdict on a batch's retraction scope."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT rule_version, status FROM bay_commits WHERE batch_key = ?",
+                (batch_key,),
+            ).fetchone()
+            if row is None:
+                return RetractionEligibility(
+                    batch_key=batch_key,
+                    found=False,
+                    status=None,
+                    rule_version=None,
+                    shards_persisted=False,
+                    retractable=False,
+                    already_retracted=False,
+                    out_of_retention=False,
+                    reason="unknown_batch",
+                )
+            status = str(row["status"])
+            rule_version = int(row["rule_version"])
+            shard_row = self._conn.execute(
+                "SELECT 1 FROM bay_commit_shards WHERE batch_key = ? LIMIT 1", (batch_key,)
+            ).fetchone()
+            shards_persisted = shard_row is not None
+            if status == "RETRACTED":
+                return RetractionEligibility(
+                    batch_key=batch_key,
+                    found=True,
+                    status=status,
+                    rule_version=rule_version,
+                    shards_persisted=shards_persisted,
+                    retractable=False,
+                    already_retracted=True,
+                    out_of_retention=False,
+                    reason="already_retracted",
+                )
+            if not shards_persisted:
+                return RetractionEligibility(
+                    batch_key=batch_key,
+                    found=True,
+                    status=status,
+                    rule_version=rule_version,
+                    shards_persisted=False,
+                    retractable=False,
+                    already_retracted=False,
+                    out_of_retention=True,
+                    reason="out_of_retention",
+                )
+            return RetractionEligibility(
+                batch_key=batch_key,
+                found=True,
+                status=status,
+                rule_version=rule_version,
+                shards_persisted=True,
+                retractable=True,
+                already_retracted=False,
+                out_of_retention=False,
+                reason="retractable",
+            )
+
     def retract_commit(self, batch_key: str) -> RetractReceipt:
         now = _now_ms()
         with self._lock:
@@ -325,12 +575,44 @@ class HydroSnapLedgerService:
                     "UPDATE bay_commits SET status = 'RETRACTED', retracted_at_ms = ? WHERE batch_key = ?",
                     (now, batch_key),
                 )
+                # Remove durable shards in the same transaction so a retried retraction
+                # after a crash cannot subtract the same batch twice.
+                self._conn.execute(
+                    "DELETE FROM bay_commit_shards WHERE batch_key = ?", (batch_key,)
+                )
                 self._conn.execute("COMMIT")
                 return RetractReceipt(batch_key, True, False, int(row["rule_version"]), now)
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+
+    def retract_commit_enforced(self, batch_key: str) -> RetractReceipt:
+        """Retracts only when durable shard evidence proves the batch is inside scope.
+
+        Raises ``RetractionRejectedError`` for retention-purged batches instead of
+        silently marking the ledger retracted while leaving aggregate stats unchanged.
+        Already-retracted and unknown batches keep the idempotent / not-found semantics
+        of :meth:`retract_commit`.
+        """
+        eligibility = self.check_retraction_eligibility(batch_key)
+        if not eligibility.found:
+            return RetractReceipt(batch_key, False, False, None, None)
+        if eligibility.already_retracted:
+            row = self.get_commit(batch_key)
+            return RetractReceipt(
+                batch_key,
+                True,
+                True,
+                eligibility.rule_version,
+                row.retracted_at_ms if row is not None else None,
+            )
+        if eligibility.out_of_retention:
+            raise RetractionRejectedError(
+                f"batch_key {batch_key!r} is outside the durable retraction window:"
+                " sufficient-statistic shards have been purged, so exact correction is unavailable"
+            )
+        return self.retract_commit(batch_key)
 
     def get_latest_snapshot(self, rule_version: int | None = None) -> RackSnapshotRecord | None:
         with self._lock:

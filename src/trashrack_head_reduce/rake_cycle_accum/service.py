@@ -59,6 +59,35 @@ class RakeCycleAccumulatorService:
             state.pending_weight = _ZERO
         return state
 
+    def reset_version_state(self, rule_version: int) -> RakeAccumulatorState:
+        """Discards all accumulated schedule state for one rule version before replay."""
+        state = RakeAccumulatorState(rule_version=rule_version)
+        self._states[rule_version] = state
+        return state
+
+    def replay_step_from_snapshot(
+        self,
+        snapshot: ReductionSnapshot,
+        surge_report: SurgeGuardReport,
+        rule: HydroRuleSpec,
+    ) -> RakeStepUpdate:
+        """Replays one historical commit step without enforcing the active-version fence.
+
+        Used when rebuilding a schedule after retraction or process restart: the replay
+        reproduces the exact per-batch gradient, L2 clip, and decay sequence that live
+        ingestion would have produced over the corrected (retraction-free) commit set,
+        so the resulting schedule vector matches a from-scratch full recomputation.
+        """
+        target = self._state_for(rule.rule_version)
+        prev_active = self._active_version
+        self._active_version = rule.rule_version
+        try:
+            return self.step_from_snapshot(snapshot, surge_report, rule)
+        finally:
+            # Restore the caller's active version; the replayed state stays stored in
+            # ``self._states`` and remains reachable via get_state / later activation.
+            self._active_version = prev_active
+
     def accumulate_micro_gradients(
         self,
         rule: HydroRuleSpec,

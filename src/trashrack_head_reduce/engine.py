@@ -11,6 +11,8 @@ from .headloss_mask_norm import HeadlossMaskNormService
 from .hydro_snap_ledger import (
     HydroRuleSpec,
     HydroSnapLedgerService,
+    RetractionEligibility,
+    RetractionRejectedError,
     RuleRollbackOutcome,
 )
 from .intake_bay_loader import BayReading, IntakeBayLoaderService
@@ -20,6 +22,32 @@ from .rack_equiv_bench import (
     StreamingBenchReport,
 )
 from .rake_cycle_accum import RakeCycleAccumulatorService, RakeStepUpdate
+
+
+@dataclass(frozen=True)
+class RetractionPolicy:
+    """Bounded-memory policy defining the provable retraction window.
+
+    Two independent bounds are maintained, satisfying both correction reach and
+    flood-season cost constraints:
+
+    - ``in_memory_history`` : per-version ring-buffer size for the reducer's live
+      inverse-retraction path. Bounds steady-state memory regardless of uptime.
+    - ``durable_shard_batches`` : number of batches whose compact Decimal sufficient
+      statistics are retained in SQLite. Bounds durable storage; older audit rows remain
+      but lose exact-retraction eligibility (reported as ``out_of_retention``).
+      ``None`` means retain durable shards indefinitely (bounded implicitly by disk).
+    """
+
+    in_memory_history: int = 256
+    durable_shard_batches: int | None = None
+
+    def normalized(self) -> "RetractionPolicy":
+        if self.in_memory_history < 1:
+            raise ValueError("in_memory_history must be >= 1")
+        if self.durable_shard_batches is not None and self.durable_shard_batches < 1:
+            raise ValueError("durable_shard_batches must be >= 1 or None")
+        return self
 
 
 @dataclass(frozen=True)
@@ -63,11 +91,17 @@ class TrashrackAlignmentEngine:
         self,
         db_path: str = ":memory:",
         policy: ShardMergePolicy | None = None,
+        retraction_policy: RetractionPolicy | None = None,
+        replay_on_start: bool = True,
     ) -> None:
+        self.retraction_policy = (retraction_policy or RetractionPolicy()).normalized()
+        merge_policy = policy or ShardMergePolicy(
+            max_commit_history=self.retraction_policy.in_memory_history
+        )
         self.ledger = HydroSnapLedgerService(db_path=db_path)
         self.loader = IntakeBayLoaderService()
         self.normalizer = HeadlossMaskNormService()
-        self.reducer = BayPanelReducerService(policy=policy)
+        self.reducer = BayPanelReducerService(policy=merge_policy)
         self.surge_guard = DebrisSurgeGuardService()
         active_rule = self.ledger.get_active_rule()
         self.rake_accum = RakeCycleAccumulatorService(
@@ -76,6 +110,72 @@ class TrashrackAlignmentEngine:
         self.bench = RackEquivBenchService()
         self._last_watermark_ms = 0
         self._last_surge_by_version: dict[int, SurgeGuardReport] = {}
+        self._next_seq_no = 0
+        if replay_on_start:
+            self.rebuild_from_ledger()
+
+    # ------------------------------------------------------------------
+    # Durable replay / restart recovery
+    # ------------------------------------------------------------------
+    def rebuild_from_ledger(self) -> dict[str, Any]:
+        """Rebuilds reducer stats and rake schedules solely from durable ledger shards.
+
+        This is the single correction-and-recovery primitive: every committed batch
+        whose shard evidence is still retained is replayed through the exact same
+        associative merge, surge evaluation, gradient, clip and decay operators used by
+        live ingestion. Retracted batches carry no shard rows and are therefore
+        automatically excluded, making the rebuilt state identical to a full
+        recomputation over the corrected commit set — across shift changes and restarts.
+        """
+        durable_batches = self.ledger.list_committed_shard_batches()
+        versions = sorted({ver for _, _, ver, _ in durable_batches})
+        # Also clear any version that currently holds in-memory state but lost all
+        # durable batches (e.g. the only remaining batch was just retracted), otherwise
+        # stale pressure statistics would survive a correction.
+        versions = sorted(set(versions) | set(self.reducer.version_keys()))
+        for version in versions:
+            rule = self.ledger.get_rule(version)
+            ordered = [
+                (batch_key, shards)
+                for _, batch_key, ver, shards in durable_batches
+                if ver == version
+            ]
+            self.reducer.rebuild_version(version, ordered)
+
+            # Replay per-batch cumulative snapshots so clip/decay sequence is reproduced.
+            self.rake_accum.reset_version_state(version)
+            cumulative: dict[str, Any] = {}
+            last_surge: SurgeGuardReport | None = None
+            for batch_key, shards in ordered:
+                for bay_id, shard in shards.items():
+                    if bay_id in cumulative:
+                        cumulative[bay_id] = self.reducer.merge_pair(cumulative[bay_id], shard)
+                    else:
+                        cumulative[bay_id] = shard
+                snap = self.reducer.snapshot_from_states(version, dict(cumulative))
+                surge = self.surge_guard.evaluate_snapshot(snap, rule)
+                self.rake_accum.replay_step_from_snapshot(snap, surge, rule)
+                last_surge = surge
+            final_snap = self.reducer.snapshot(version)
+            self._last_surge_by_version[version] = (
+                last_surge
+                if last_surge is not None
+                else self.surge_guard.evaluate_snapshot(final_snap, rule)
+            )
+
+        self._next_seq_no = max(
+            (seq for seq, _, _, _ in durable_batches),
+            default=-1,
+        ) + 1
+        latest_watermark = 0
+        for commit in self.ledger.list_commits(limit=500, include_retracted=True):
+            latest_watermark = max(latest_watermark, commit.watermark_ms)
+        self._last_watermark_ms = latest_watermark
+        return {
+            "replayed_batch_count": len(durable_batches),
+            "replayed_versions": versions,
+            "next_seq_no": self._next_seq_no,
+        }
 
     def active_rule(self) -> HydroRuleSpec:
         rule = self.ledger.get_active_rule()
@@ -90,10 +190,11 @@ class TrashrackAlignmentEngine:
         watermark_ms: int,
     ) -> AlignmentCycleResult:
         rule = self.active_rule()
-        # Check idempotent replay before mutating in-memory accumulators.
-        existing_commits = {c.batch_key: c for c in self.ledger.list_commits(limit=500)}
-        if batch_key in existing_commits:
-            prev = existing_commits[batch_key]
+        # Durable idempotency check: authoritative even across restarts and beyond any
+        # in-memory window, so replays never double-count and retracted keys are visible.
+        existing = self.ledger.get_commit(batch_key)
+        if existing is not None:
+            prev = existing
             snap = self.reducer.snapshot(prev.rule_version)
             surge = self._last_surge_by_version.get(
                 prev.rule_version,
@@ -147,6 +248,19 @@ class TrashrackAlignmentEngine:
                 "future_leaked_ids": list(loaded.future_leaked_ids),
             },
         )
+        # Persist exact sufficient-statistic shards as the durable retraction evidence.
+        # Always write (even an empty-marker row for fully masked batches) so eligibility,
+        # retention ordering, and replay stay well defined for every committed batch.
+        batch_shards = self.reducer.get_history_shards(rule.rule_version, batch_key) or {}
+        self.ledger.record_commit_shards(
+            batch_key=batch_key,
+            rule_version=rule.rule_version,
+            seq_no=self._next_seq_no,
+            shards=batch_shards,
+        )
+        self._next_seq_no += 1
+        self._enforce_durable_retention()
+
         return AlignmentCycleResult(
             batch_key=batch_key,
             rule_version=rule.rule_version,
@@ -162,22 +276,99 @@ class TrashrackAlignmentEngine:
             checkpoint_digest=snapshot.checkpoint_digest,
         )
 
+    def _enforce_durable_retention(self) -> list[str]:
+        bound = self.retraction_policy.durable_shard_batches
+        if bound is None:
+            return []
+        return self.ledger.purge_shard_retention(keep_batches=bound)
+
+    # ------------------------------------------------------------------
+    # Retraction scope and correction
+    # ------------------------------------------------------------------
+    def retraction_scope(self, batch_key: str) -> RetractionEligibility:
+        """Returns the durable, restart-safe eligibility verdict for one batch key."""
+        return self.ledger.check_retraction_eligibility(batch_key)
+
+    def retraction_window(self) -> dict[str, Any]:
+        """Describes the configured retraction window and current durable occupancy."""
+        policy = self.retraction_policy
+        durable_count = self.ledger.count_shard_batches()
+        return {
+            "in_memory_history_per_version": policy.in_memory_history,
+            "durable_shard_batch_limit": policy.durable_shard_batches,
+            "durable_shard_batches_retained": durable_count,
+            "retraction_basis": (
+                "A batch is retractable exactly while its Decimal sufficient-statistic"
+                " shards are retained durably; in-memory eviction never blocks retraction,"
+                " and retention-purged batches are rejected instead of partially corrected."
+            ),
+        }
+
     def retract_batch(self, batch_key: str) -> dict[str, Any]:
-        receipt = self.ledger.retract_commit(batch_key)
-        retracted_reducer = False
-        snapshot_dict: dict[str, Any] | None = None
-        if receipt.found and receipt.rule_version is not None:
-            retracted_reducer, snap = self.reducer.retract_batch(receipt.rule_version, batch_key)
-            rule = self.ledger.get_rule(receipt.rule_version)
-            self._last_surge_by_version[receipt.rule_version] = self.surge_guard.evaluate_snapshot(
-                snap,
-                rule,
+        """Idempotently retracts a batch and forces whole-history equivalent correction.
+
+        Correction guarantee: after the ledger marks the batch RETRACTED, both the
+        per-bay pressure statistics and the rake dispatch schedule are rebuilt by
+        replaying every still-retained committed batch in canonical order. The result is
+        identical to never having ingested the retracted batch (full recompute parity),
+        while late valid samples carried by other batches remain counted. A repeated
+        retraction returns the already-retracted receipt without any second subtraction.
+        """
+        eligibility = self.ledger.check_retraction_eligibility(batch_key)
+        if not eligibility.found:
+            return {
+                "receipt": {
+                    "batch_key": batch_key,
+                    "found": False,
+                    "already_retracted": False,
+                    "rule_version": None,
+                    "retracted_at_ms": None,
+                },
+                "eligibility": eligibility.to_dict(),
+                "reducer_updated": False,
+                "snapshot": None,
+                "rebuild": None,
+            }
+        if eligibility.already_retracted:
+            commit = self.ledger.get_commit(batch_key)
+            return {
+                "receipt": {
+                    "batch_key": batch_key,
+                    "found": True,
+                    "already_retracted": True,
+                    "rule_version": eligibility.rule_version,
+                    "retracted_at_ms": commit.retracted_at_ms if commit else None,
+                },
+                "eligibility": eligibility.to_dict(),
+                "reducer_updated": False,
+                "snapshot": self.reducer.snapshot(
+                    eligibility.rule_version  # type: ignore[arg-type]
+                ).to_dict(),
+                "rebuild": None,
+            }
+        if eligibility.out_of_retention:
+            # Explicit refusal: never mark the ledger retracted without provable correction.
+            raise RetractionRejectedError(
+                f"batch_key {batch_key!r} is outside the retraction window"
+                f" ({self.retraction_window()})"
             )
-            snapshot_dict = snap.to_dict()
+
+        receipt = self.ledger.retract_commit_enforced(batch_key)
+        # Authoritative correction path: replay durable evidence excluding the retracted
+        # batch, restoring bay pressure, surge weights and rake schedule together.
+        rebuild_info = self.rebuild_from_ledger()
+        target_version = receipt.rule_version
+        snap = (
+            self.reducer.snapshot(target_version)
+            if target_version is not None
+            else self.reducer.snapshot(self.active_rule().rule_version)
+        )
         return {
             "receipt": receipt.to_dict(),
-            "reducer_updated": retracted_reducer,
-            "snapshot": snapshot_dict,
+            "eligibility": eligibility.to_dict(),
+            "reducer_updated": True,
+            "snapshot": snap.to_dict(),
+            "rebuild": rebuild_info,
         }
 
     def rollback_rule(
@@ -206,6 +397,7 @@ class TrashrackAlignmentEngine:
             "reduction_snapshot": snap.to_dict(),
             "surge_report": surge.to_dict(),
             "rake_accumulator": self.rake_accum.get_state(rule.rule_version).to_dict(),
+            "retraction_window": self.retraction_window(),
             "latest_persisted_snapshot": latest_db_snap.to_dict() if latest_db_snap else None,
         }
 
@@ -219,6 +411,7 @@ class TrashrackAlignmentEngine:
             "watermark_ms": self._last_watermark_ms,
             "commit_count": len(commits),
             "retracted_count": sum(1 for c in commits if c.status == "RETRACTED"),
+            "retraction_window": self.retraction_window(),
             "quarantined_bays": list(surge.quarantined_bays) if surge else [],
             "commits": [c.to_dict() for c in commits],
         }

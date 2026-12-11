@@ -8,6 +8,8 @@ from .models import (
     OptimisticLockError,
     RackSnapshotRecord,
     RetractReceipt,
+    RetractionEligibility,
+    RetractionRejectedError,
     RuleNotFoundError,
     RuleRollbackOutcome,
 )
@@ -22,6 +24,8 @@ __all__ = [
     "OptimisticLockError",
     "RackSnapshotRecord",
     "RetractReceipt",
+    "RetractionEligibility",
+    "RetractionRejectedError",
     "RuleNotFoundError",
     "RuleRollbackOutcome",
 ]

@@ -186,6 +186,35 @@ class BayPanelReducerService:
         batch_shards = history.pop(batch_key, None)
         if batch_shards is None:
             return False, self.snapshot(rule_version)
+        self._apply_inverse(rule_version, batch_shards)
+        return True, self.snapshot(rule_version)
+
+    def retract_batch_with_shards(
+        self,
+        rule_version: int,
+        batch_key: str,
+        batch_shards: dict[str, BayShardState],
+    ) -> tuple[bool, ReductionSnapshot]:
+        """Inverse-retracts a batch whose shards come from the durable ledger.
+
+        This covers batches evicted from the in-memory ring buffer or reloaded after a
+        process restart: the durable sufficient-statistic shards are mathematically
+        identical to what :meth:`build_shard_states` would produce, so the inverse merge
+        restores the exact pre-commit state. Retracting an unknown batch is a no-op so
+        retried retractions never double-subtract.
+        """
+        history = self._history_by_version[rule_version]
+        history.pop(batch_key, None)
+        if not batch_shards:
+            return False, self.snapshot(rule_version)
+        self._apply_inverse(rule_version, batch_shards)
+        return True, self.snapshot(rule_version)
+
+    def _apply_inverse(
+        self,
+        rule_version: int,
+        batch_shards: dict[str, BayShardState],
+    ) -> None:
         state_map = self._states_by_version[rule_version]
         for bay_id in sorted(batch_shards):
             if bay_id not in state_map:
@@ -195,7 +224,54 @@ class BayPanelReducerService:
                 state_map.pop(bay_id, None)
             else:
                 state_map[bay_id] = updated
-        return True, self.snapshot(rule_version)
+
+    def rebuild_version(
+        self,
+        rule_version: int,
+        ordered_batches: list[tuple[str, dict[str, BayShardState]]],
+    ) -> ReductionSnapshot:
+        """Deterministically rebuilds one rule version by replaying durable batch shards.
+
+        Batches must be supplied in canonical commit order. Replay uses the same
+        associative :meth:`merge_pair` operator as live ingestion, so the rebuilt
+        sufficient statistics and checkpoint digest are bit-for-bit identical to a
+        whole-history full recomputation that never saw the retracted/purged batches.
+        The in-memory history ring is repopulated (and still bounded) while the durable
+        ledger remains the unbounded source of truth.
+        """
+        self.clear_version(rule_version)
+        history = self._history_by_version[rule_version]
+        state_map = self._states_by_version[rule_version]
+        for batch_key, batch_shards in ordered_batches:
+            if not batch_shards:
+                continue
+            for bay_id in sorted(batch_shards):
+                incoming = batch_shards[bay_id]
+                if incoming.active_count <= 0 or incoming.weight_sum <= _ZERO:
+                    continue
+                if bay_id in state_map:
+                    state_map[bay_id] = self.merge_pair(state_map[bay_id], incoming)
+                else:
+                    state_map[bay_id] = incoming
+            history[batch_key] = batch_shards
+            while len(history) > self._policy.max_commit_history:
+                history.popitem(last=False)
+        return self.snapshot(rule_version)
+
+    def get_history_shards(
+        self,
+        rule_version: int,
+        batch_key: str,
+    ) -> dict[str, BayShardState] | None:
+        """Returns in-memory retained shards for a batch, or ``None`` once evicted."""
+        return self._history_by_version[rule_version].get(batch_key)
+
+    def retained_batch_keys(self, rule_version: int) -> tuple[str, ...]:
+        return tuple(self._history_by_version[rule_version].keys())
+
+    def version_keys(self) -> tuple[int, ...]:
+        """Rule versions currently holding any in-memory state (including empty ones)."""
+        return tuple(sorted(self._states_by_version.keys()))
 
     def snapshot_from_states(
         self,

@@ -108,6 +108,38 @@ class RetractReceipt:
 
 
 @dataclass(frozen=True)
+class RetractionEligibility:
+    """Authoritative verdict on whether a batch may still be retracted.
+
+    The verdict is derived solely from durable ledger state, so it stays
+    consistent across shift changes and process restarts:
+
+    - ``retractable``       : durable shard stats exist and the batch is COMMITTED.
+    - ``already_retracted`` : ledger row is already marked RETRACTED (idempotent no-op).
+    - ``out_of_retention``  : shard stats have been purged by the bounded retention
+                              policy; exact inverse correction is no longer provable.
+    - ``unknown_batch``     : no ledger row exists for the batch key.
+    """
+
+    batch_key: str
+    found: bool
+    status: str | None
+    rule_version: int | None
+    shards_persisted: bool
+    retractable: bool
+    already_retracted: bool
+    out_of_retention: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class RetractionRejectedError(LedgerError):
+    """Raised when a retraction targets a batch outside the durable retention window."""
+
+
+@dataclass(frozen=True)
 class RuleRollbackOutcome:
     """Outcome of switching or rolling back the active rule version."""
 

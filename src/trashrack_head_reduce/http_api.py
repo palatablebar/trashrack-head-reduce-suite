@@ -9,7 +9,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .engine import TrashrackAlignmentEngine
-from .hydro_snap_ledger import LedgerError, OptimisticLockError, RuleNotFoundError
+from .hydro_snap_ledger import (
+    LedgerError,
+    OptimisticLockError,
+    RetractionRejectedError,
+    RuleNotFoundError,
+)
 
 ROUTES_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness probe and active rule version"},
@@ -37,7 +42,12 @@ ROUTES_CATALOG: tuple[dict[str, str], ...] = (
     {
         "method": "POST",
         "path": "/api/v1/trashrack/retract",
-        "summary": "Idempotently retract a late or faulty batch commit",
+        "summary": "Idempotently retract an in-window batch and rebuild stats and rake schedule",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/trashrack/retraction-scope",
+        "summary": "Report the bounded retraction window and per-batch eligibility verdict",
     },
 )
 
@@ -81,6 +91,18 @@ class TrashrackRouter:
             except ValueError:
                 return int(HTTPStatus.BAD_REQUEST), {"error": "invalid limit query parameter"}
             return int(HTTPStatus.OK), self._engine.get_audit_summary(limit=limit)
+
+        if upper_method == "GET" and path == "/api/v1/trashrack/retraction-scope":
+            batch_key = query.get("batch_key", [None])[0]
+            if not batch_key:
+                return int(HTTPStatus.OK), self._engine.retraction_window()
+            return (
+                int(HTTPStatus.OK),
+                {
+                    "window": self._engine.retraction_window(),
+                    "eligibility": self._engine.retraction_scope(str(batch_key)).to_dict(),
+                },
+            )
 
         if upper_method == "POST" and path == "/api/v1/trashrack/bays":
             return self._handle_submit_bays(body)
@@ -157,7 +179,17 @@ class TrashrackRouter:
         batch_key = payload.get("batch_key")
         if not batch_key:
             return int(HTTPStatus.BAD_REQUEST), {"error": "batch_key is required"}
-        result = self._engine.retract_batch(str(batch_key))
+        key = str(batch_key)
+        try:
+            result = self._engine.retract_batch(key)
+        except RetractionRejectedError as exc:
+            eligibility = self._engine.retraction_scope(key).to_dict()
+            return int(HTTPStatus.CONFLICT), {
+                "error": "retraction_out_of_retention",
+                "detail": str(exc),
+                "eligibility": eligibility,
+                "window": self._engine.retraction_window(),
+            }
         status = int(HTTPStatus.OK) if result["receipt"]["found"] else int(HTTPStatus.NOT_FOUND)
         return status, result
 
